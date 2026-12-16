@@ -1,6 +1,6 @@
 # WDB Windows 远程桌面（桌面镜像与控制）需求说明
 
-- 文档版本：v0.4（草案，待评审）
+- 文档版本：v0.5（草案，待评审）
 - 更新日期：2026-12-16
 - 文档性质：需求与版本规划，**不含实现代码**；协议、原生与打包的具体实现由开发角色落地
 - 事实基线：仓库 `main` 当前源码（`package.json` 版本 `0.1.2`）；所有实现结论均给出 `src/`、`native/`、`scripts/`、`docs/`、`skills/` 位置
@@ -18,7 +18,8 @@
 | MVP 定义 | 以 §4.1 的 scrcpy 对照表为准：表中「纳入 MVP」的项全部属于交付面，包括多显示器、音频转发、剪贴板、录制、窗口行为、无窗口输出、多设备选择 |
 | 不适用 | scrcpy 的 Android 专属能力（摄像头镜像、OTG、虚拟显示、设备按键、uhid 键鼠、手柄）标注不适用并写明原因，**不臆造 Windows 替代** |
 | 主要风险 | ① 与现有"不提供实时视频串流"定位冲突；② 现有原生链路是"一次性进程 + 文件输出"，需常驻采集与逐帧传输；③ 观看端需新增客户端宿主二进制，触及打包策略；④ 音频为全新采集链路（WASAPI loopback），可行性待验证；⑤ 剪贴板为全新原生能力且含泄密风险；⑥ 输入精度与多屏/DPI 坐标；⑦ 双路采集（镜像 + 录制） |
-| 待确认 | 控制默认是否开启（D3）、观看端分发方式（D4）、技术选型门槛（D5）、录制双路采集（D6）、音频可行性（D9）、快捷键键位（D10）、剪贴板默认方向（D11）；**不替维护者拍板** |
+| 控制默认（已决策） | **默认开启控制**：不带参数即在窗口内键鼠可控；`--read-only` 关闭控制；控制沿用既有配对授权，**不扩张权限边界** |
+| 待确认 | 观看端分发方式（D4）、技术选型门槛（D5）、录制双路采集（D6）、音频可行性（D9）、快捷键键位（D10）、剪贴板默认方向（D11）；**不替维护者拍板** |
 
 ## 1. 背景与目标
 
@@ -60,7 +61,7 @@
 | 命令组 | `desktop`（既有） | 已存在，语义为"桌面观察/会话" |
 | 会话子命令 | `wdb desktop mirror` | 前台流会话：进入即开窗、镜像、可控制；Ctrl+C 或关窗结束 |
 | 观看端 | 内置窗口（默认） | CLI 直接拉起；不要求另装播放器，不打开浏览器 |
-| 控制默认值 | 待确认（§9 D3） | 建议默认开启并提供 `--read-only`；无论默认值如何，注入都属配对已授权的既有能力 |
+| 控制默认值 | **默认开启**（已决策，§9 D3） | 不带参数即键鼠可控；`--read-only` 关闭控制；控制不新增授权种类，仍受控制权、租约与撤销约束 |
 | 无头输出 | `--output <path 或 ->` | 与窗口互斥，供 CI、取证、回归 |
 | 保留备选 | `wdb mirror` | 仅当其他产品线抢占 `desktop` 命名时启用，MVP 不做别名 |
 
@@ -84,7 +85,8 @@
                      [--window-width <px>] [--window-height <px>]
                      [--output <path 或 ->] [--json]
     Opens a desktop window, mirrors the selected monitor (H.264 over the paired WSS
-    session) and forwards mouse/keyboard from that window unless --read-only.
+    session) and forwards mouse/keyboard from that window by default; --read-only disables
+    all input injection for that session.
     Closing the window ends the session; Ctrl+C closes it locally, idempotently.
     --json emits NDJSON lifecycle events, not one final envelope.
 ```
@@ -216,7 +218,7 @@
 | 16 | 音频编码与码率（`--audio-codec`、`--audio-bit-rate`） | `--audio-codec`（取值 aac 或 opus）、`--audio-bitrate` | 是 | AAC 走 Media Foundation；Opus 仅在含 FFmpeg 的服务端包可用（[src/recording-backends.js:5-11](../src/recording-backends.js#L5-L11)）；不可用时报 `AUDIO_CODEC_UNAVAILABLE`，不静默改编码 |
 | 17 | 音频复制/不静音本机（`--audio-dup`） | 无 | 不适用 | 桌面采集不改变本机播放，无需"复制音频"概念 |
 | 18 | 键鼠控制 | 窗口内鼠标/键盘 | 是 | 现 `input.mouse`/`input.key`/`input.text`（[native/DesktopBridge.cs:306-313](../native/DesktopBridge.cs#L306-L313)）；需常驻通道 |
-| 19 | 只读/无控制（`--no-control`） | `--read-only` | 是 | 默认值待确认（§9 D3） |
+| 19 | 只读/无控制（`--no-control`） | `--read-only` | 是 | 已决策默认开启控制（§9 D3）；`--read-only` 关闭该会话的全部输入注入 |
 | 20 | 键盘注入模式（`--keyboard` uhid/sdk） | 无 | 不适用 | uhid 是 Android HID 设备模拟；Windows 侧统一 `SendInput`，无对等模式 |
 | 21 | 鼠标注入模式（`--mouse` uhid/sdk） | 无 | 不适用 | 同上 |
 | 22 | 手柄转发（`--gamepad`） | 无 | 不适用 | 需第三方虚拟手柄驱动（ViGEm 类），不在仓库边界内 |
@@ -244,7 +246,7 @@
 MVP 同时满足以下条件才可发布：
 
 1. **眼**：对照表第 1–7、12–13、29–34 项可用；窗口由 CLI 直接拉起，不依赖外部播放器或浏览器。
-2. **手**：第 18–19、23 项可用；位置精度、焦点、坐标失效、控制权与释放符合 §5。
+2. **手**：第 18–19、23 项可用；**默认即键鼠可控**（不带参数），`--read-only` 关闭控制；位置精度、焦点、坐标失效、控制权与释放符合 §5。
 3. **声**：第 15–16 项可用；音频与画面同步可接受（§5 性能项）。
 4. **交换**：第 26 项剪贴板双向可用（默认方向待确认 D11）。
 5. **留证**：第 27 项录制可用（服务端 MP4），或按 D6 结论显式调整并在文档标注。
@@ -354,7 +356,7 @@ MVP 同时满足以下条件才可发布：
 | M-A14 | 精度 | 多屏与混合 DPI | 多屏不同 DPI 下：主屏点击正确；点击非所镜像屏区域被拒（`INVALID_COORDINATE`）而非误点；DPI/布局变化后注入被拒（`DISPLAY_CHANGED`）并要求重新观察 |
 | M-A15 | 功能 | 快捷键 | 全屏、退出、复制/粘贴等镜像快捷键生效且不与远端常用的 Ctrl+A/C/V 冲突（键位方案见 §9 D10）；`--shortcut-mod` 可改修饰键 |
 | M-A16 | 异常 | 焦点门控 | 目标窗口无法取得前台时返回 `FOCUS_DENIED`，用两个测试窗口交叉验证不误注入 |
-| M-A17 | 权限 | 只读开关 | `--read-only` 时窗口不注入任何输入，`ready` 明确 mode；控制事件被拒并记录 |
+| M-A17 | 权限 | 控制默认与只读 | 不带任何开关启动时 `ready.mode=control`，窗口内鼠标/键盘立即生效（正向用例：单击目标按钮生效）；`--read-only` 时 `ready.mode=read-only`，**所有输入注入被拒绝并返回明确错误码**（如 `INPUT_DISABLED`）且有可见提示；两种模式下均无残留按键状态 |
 | M-A18 | 权限 | 控制权冲突 | A 控制中 B 发起控制返回 `CONTROL_BUSY`，无静默双控（两个测试应用同时记录收到的输入） |
 | M-A19 | 功能 | 控制权释放 | A 关窗后 B 重试成功；A 的按键在 5 秒内无残留按下状态 |
 | M-A20 | 异常 | 失联释放 | 控制中拔网线/杀客户端进程，10 秒内所有按键与触点释放，无拖拽锁死 |
@@ -413,6 +415,7 @@ MVP 同时满足以下条件才可发布：
 | M-A48 | 异常 | 锁屏/未登录 | 返回 `DESKTOP_UNAVAILABLE`；解锁后重发可恢复；无自动解锁、无黑屏假成功 |
 | M-A49 | 异常 | 能力不匹配 | 新客户端连旧服务端（无镜像能力位）返回 `FEATURE_UNAVAILABLE`，不重试、不降级为"截图轮播" |
 | M-A50 | 异常 | 并发配额 | 单客户端第二个镜像 `RESOURCE_LIMIT`；全机上限内可并存，超出被拒并给出上限 |
+| M-A51 | 权限 | 控制不扩张权限边界 | 未配对或已撤销客户端无法获得控制会话；`--admin` 不适用于镜像；控制不新增授权种类（`clients list` 输出不变）；输入仍受控制权、租约与撤销约束；helper 仍为非提权桌面用户 |
 
 ### 5.8 性能基线（全部待基准校准）
 
@@ -460,7 +463,7 @@ MVP 同时满足以下条件才可发布：
 1. **协议**：不修改 `wdb.stream.v1` 的既有消息语义、`LIMITS` 数值与 `hello` 严格校验（[src/stream-protocol.js:3](../src/stream-protocol.js#L3)、[:51](../src/stream-protocol.js#L51)）；镜像所需元素只给需求与协商要求（§8）。
 2. **TLS pin-before-request**：复用既有传输与证书固定链路，不新增"先连后校验"方式（[src/client-transport.js](../src/client-transport.js)、[docs/CLI.md:32](CLI.md#L32)）。
 3. **helper 认证**：`helper-secret`、loopback-only、`Bearer` 校验不变（[src/helper.js:6](../src/helper.js#L6)、[:14](../src/helper.js#L14)）；不新增 helper 认证方式，不把 helper 暴露到 LAN。
-4. **普通用户 / SYSTEM 权限边界**：镜像不提供提权路径，`--admin` 不适用；helper 仍为 `Interactive` + `Limited`（[scripts/register-service.ps1:22](../scripts/register-service.ps1#L22)）。
+4. **普通用户 / SYSTEM 权限边界**：镜像不提供提权路径，`--admin` 不适用；helper 仍为 `Interactive` + `Limited`（[scripts/register-service.ps1:22](../scripts/register-service.ps1#L22)）。**默认开启控制不改变这条边界**：注入仍以 helper 的桌面用户身份执行，不新增授权种类，也不因镜像扩大配对已授予的范围。
 5. **签名与 hash 冻结的构建脚本**：三阶段 `Prepare → Package → Finalize`、BuildId 冻结与 `scripts/verify-release.ps1` 不改口径；新增原生二进制走既有 payload 流程（[scripts/prepare-server-payload.ps1:23-33](../scripts/prepare-server-payload.ps1#L23-L33)），不得安装后现场编译。
 6. **`release/` 下已发布 EXE**：`release/0.1.0`、`0.1.1`、`0.1.2` 不得覆盖或重新打包；镜像只能进入新版本号与新 BuildId。
 7. **客户端打包**：观看端二进制进入 npm/客户端包涉及白名单与校验清单（[packaging/npm/package.template.json](../packaging/npm/package.template.json)、[scripts/verify-package.js:38](../scripts/verify-package.js#L38)），属**需单独授权的打包变更**；本文只提要求，不擅自改脚本。
@@ -495,7 +498,7 @@ MVP 同时满足以下条件才可发布：
 | --- | --- | --- | --- |
 | D1 | 是否修改产品定位表述（[AGENTS.md:3](../AGENTS.md#L3)、[README.md:28](../README.md#L28)、竞品分析） | 不改会造成文档与功能自相矛盾 | 由维护者批准一次性定位变更：定位仍为"调试通路"，远程桌面作为会话能力 |
 | **D2** | **观看端形态** | 已决策 | **已决策（2026-12-16）**：CLI 直接拉起窗口；不依赖 ffplay/mpv/VLC，不用浏览器；选型见 §4.5 |
-| D3 | 控制默认是否开启 | 误操作风险 vs "手"的可用性 | 建议**默认开启 + `--read-only`**：与 scrcpy 一致；与既有授权模型一致（配对即授权，`wdb mouse`/`key` 本就能注入，默认值不构成权限扩张）；若默认只读，"手"变成需额外开关的体验。反向意见：默认只读更适合纯观看。**待确认，不替维护者拍板** |
+| **D3** | **控制默认是否开启** | 已决策 | **已决策（2026-12-16）**：默认开启控制，不带参数即在窗口内键鼠可控；`--read-only` 关闭该会话的全部输入注入。理由：与 scrcpy 一致；与既有授权模型一致（配对即授权，`wdb mouse`/`key` 本就能注入）；"手"作为 MVP 门槛不应需要额外开关。约束：不得扩张权限边界（不新增授权种类、`--admin` 不适用、仍受控制权/租约/撤销约束） |
 | D4 | 观看端宿主二进制分发方式 | npm 包现为纯 JS；校验器拒绝未登记文件 | 建议 npm 按平台可选二进制 + 校验清单登记；需打包评审与体积/许可报告 |
 | D5 | 观看端技术选型门槛 | B（WebView）与 A（原生解码）取舍 | 以"首帧 ≤2 s、运行时缺失失败率可接受、音画同步达标"为 B 的保留条件，不满足即切 A |
 | D6 | `--record` 与镜像双路采集 | GPU/并发/稳定性 | 先做 30 分钟基准；不达标需调整方案（如单路采集 tee），并在发布说明显式标注 |
@@ -575,3 +578,4 @@ MVP 同时满足以下条件才可发布：
 | v0.2 | 2026-12-16 | 观看端改为 CLI 直接开窗（D2 决策），补观看端方案评估 |
 | v0.3 | 2026-12-16 | 废止 V1/V2，改为单一 MVP（画面 + 键鼠为门槛） |
 | v0.4 | 2026-12-16 | 改为 scrcpy 对照表驱动：多显示器、音频转发、剪贴板、录制、窗口行为、无窗口输出、多设备全部纳入 MVP；Android 专属项标注不适用及原因；验收按对照表逐项覆盖；新增 D9–D12 待确认项 |
+| v0.5 | 2026-12-16 | D3 决策落定：默认开启控制、`--read-only` 关闭；同步 §0/§2.1/§2.3/§4.1/§4.2 与验收（M-A17 扩为默认+只读双向用例，新增 M-A51 权限不扩张）；§7 明确该默认值不改变权限边界 |
