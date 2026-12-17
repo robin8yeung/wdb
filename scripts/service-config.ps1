@@ -5,7 +5,10 @@ function Set-WdbInstallationFirewall {
     $networkFile=Join-Path $DataDirectory 'network.json'
     Get-NetFirewallRule -Name 'WdbService-LAN' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     if ([Net.IPAddress]::IsLoopback([Net.IPAddress]::Parse($ListenAddress))) { return }
-    $rule=@{Name='WdbService-LAN';DisplayName='WDB HTTPS from local subnet';Direction='Inbound';Action='Allow';Enabled='True';Profile='Any';Protocol='TCP';LocalPort=$Port;LocalAddress='Any';RemoteAddress='LocalSubnet';Program=$NodePath;EdgeTraversalPolicy='Block'}
+    # Corporate LANs commonly route between private subnets. Keep access scoped
+    # to the WDB runtime/port and private IPv4 ranges; retain LocalSubnet for
+    # directly connected networks that use other address ranges.
+    $rule=@{Name='WdbService-LAN';DisplayName='WDB HTTPS from private networks';Direction='Inbound';Action='Allow';Enabled='True';Profile='Any';Protocol='TCP';LocalPort=$Port;LocalAddress='Any';RemoteAddress=@('LocalSubnet','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16');Program=$NodePath;EdgeTraversalPolicy='Block'}
     if (Test-Path -LiteralPath $networkFile) {
         $network=Get-Content -LiteralPath $networkFile -Raw | ConvertFrom-Json
         if ($network.mode -ne 'Lan') { return }

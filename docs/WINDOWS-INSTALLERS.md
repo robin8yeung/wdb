@@ -66,7 +66,7 @@ Start-Process '.\wdb-server-0.1.0-windows-x64-external-node-with-ffmpeg-Developm
 
 外部 Node 必须是签名有效的 OpenJS Windows x64 Node `>=22.0.0`，文件和父目录仅受 SYSTEM/管理员控制。拒绝用户目录、nvm/fnm/Volta、临时目录、UNC、重解析跳转和普通用户可写目录；在信任位置与签名通过后才运行探测。绑定记录在受保护的 `runtime-binding.json`，服务与助手均使用同一绝对路径，不按 PATH 自动换 Node。删除/移动/不支持版本通过 `scripts/service.ps1 diagnose` 明确报告；SCM Running 本身不等于健康。
 
-首次安装默认监听所有 IPv4（0.0.0.0），自动创建绑定实际 Node 路径、仅允许 LocalSubnet 访问服务端口的防火墙规则，无需手动启用 LAN。升级延续已有监听、端口和 LAN 来源范围。可选执行 `scripts/set-network.ps1 -Mode Lan -LocalAddress <本机IPv4>` 收窄网卡，或 `-Mode Localhost` 关闭 LAN。模式切换会同步更新防火墙应用路径。helper 端口不开放到 LAN。
+首次安装默认监听所有 IPv4（0.0.0.0），自动创建绑定实际 Node 路径、允许 LocalSubnet 和 IPv4 私有网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）访问服务端口的防火墙规则，支持企业内网跨子网连接，无需用户手动调整防火墙。规则只针对绑定的运行时及服务端口，不开放 helper/debug 端口，也不改变 TLS、配对和授权。升级/修复保留已有监听和端口；未显式配置来源范围的旧安装自动采用此默认策略，`network.json` 中显式配置的 LAN 来源范围或 Localhost 模式保持不变。可选执行 `scripts/set-network.ps1 -Mode Lan -LocalAddress <本机IPv4>` 收窄网卡，或 `-Mode Localhost` 关闭 LAN。模式切换会同步更新防火墙应用路径。helper 端口不开放到 LAN。
 
 ## 升级、修复与卸载
 

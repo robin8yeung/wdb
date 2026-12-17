@@ -93,7 +93,8 @@ begin
   ExternalNode := ExpandConstant('{param:NODEPATH|}');
   AccountPage := CreateInputQueryPage(wpWelcome, 'WDB desktop account',
     'Choose the real interactive desktop user',
-    'The desktop helper runs with this user''s limited permissions. Existing data and remembered clients are retained.');
+    'The desktop helper runs with this user''s limited permissions. Existing data and remembered clients are retained.' + #13#10#13#10 +
+    'Fresh installations automatically allow the WDB service port from local/private networks, including routed private subnets. TLS and client approval remain required. Explicit network policies are preserved during upgrades.');
   AccountPage.Add('Desktop account (DOMAIN\User):', False);
   if (DesktopAccount = '') and not WizardSilent then DesktopAccount := ConsoleAccount();
   AccountPage.Values[0] := DesktopAccount;
