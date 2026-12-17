@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceCommit": "5be900a8027d58e76da22926b4569f10a407dd82",
+  "sourceCommit": "661984441dc3e4dc10a5c0f2e10dfd464f9fabb9",
   "files": [
     {
       "path": "SKILL.md",
@@ -23,8 +23,8 @@
     {
       "path": "references/connection.md",
       "mode": "100644",
-      "bytes": 5811,
-      "sha256": "01b91a438c1671390580fe863a3055376f4d31e02e9213162033229ae7de2812"
+      "bytes": 6145,
+      "sha256": "df81da5d9bbfaf57f2f8283e78a5b929d7c3f38d6636886aa92892ffab68b501"
     },
     {
       "path": "references/electron.md",
