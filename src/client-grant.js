@@ -31,7 +31,47 @@ async function grantRequest(dir,file){
   const {bytesRead}=await input.read(buffer);
   grant=buffer.subarray(0,bytesRead).toString('utf8').trim();
  }finally{await input.close();}
- if(!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(grant)||grant.length>4096)throw new CliError('INVALID_GRANT','Invalid platform grant file.');
+ return grantProof(grant,privateKey);
+}
+function grantProof(grant,privateKey){
+ if(typeof grant!=='string'||!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(grant)||grant.length>4096)throw new CliError('INVALID_GRANT','Invalid platform grant.');
  return {grant,proof:crypto.sign(null,Buffer.from('wdb-delegation-v1:proof:'+grant),privateKey).toString('base64url')};
 }
-module.exports={grantKey,grantRequest};
+async function platformGrantRequest(dir,endpoint,fingerprint){
+ let target;
+ try{target=new URL(endpoint);}catch{}
+ if(!target||target.protocol!=='https:'||target.username||target.password||target.search||target.hash||
+    !/^\/api\/devices\/[A-Za-z0-9-]{1,80}\/ops-wdb-grant$/.test(target.pathname)){
+  throw new CliError('INVALID_GRANT_URL','Use the exact HTTPS WDB grant URL supplied by your platform.');
+ }
+ const {privateKey,publicKey}=await grantKey(dir);
+ async function post(body){
+  const response=await fetch(target,{method:'POST',redirect:'error',cache:'no-store',
+   headers:{'content-type':'application/json'},signal:AbortSignal.timeout(8000),
+   body:JSON.stringify({...body,publicKey,fingerprint})}).catch(()=>{
+    throw new CliError('PLATFORM_UNREACHABLE','Cannot contact the platform over verified HTTPS; check the URL, CA and network.');
+   });
+  if(!response.ok){
+   await response.body?.cancel();
+   throw new CliError('PLATFORM_GRANT_DENIED',`The platform denied the grant (HTTP ${response.status}). Check per-device enrollment.`);
+  }
+  const chunks=[];
+  let len=0;
+  for await(const c of response.body??[]){
+   len+=c.length;
+   if(len>8192)throw new CliError('INVALID_PLATFORM_RESPONSE','Platform grant response exceeds the size limit.');
+   chunks.push(c);
+  }
+  try{
+   const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(result.success!==true||!result.data)throw new Error();
+   return result.data;
+  }catch{throw new CliError('INVALID_PLATFORM_RESPONSE','Platform grant response is invalid.');}
+ }
+ const {nonce}=await post({action:'challenge'});
+ if(typeof nonce!=='string'||!(/^[A-Za-z0-9_-]{43}$/).test(nonce))throw new CliError('INVALID_PLATFORM_RESPONSE','Platform challenge is invalid.');
+ const proof=crypto.sign(null,Buffer.from('cloud-wdb-operator-v1:'+target.origin+target.pathname+':'+nonce),privateKey).toString('base64url');
+ const {grant}=await post({action:'issue',nonce,proof});
+ return grantProof(grant,privateKey);
+}
+module.exports={grantKey,grantRequest,platformGrantRequest};

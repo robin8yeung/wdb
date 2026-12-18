@@ -29,6 +29,12 @@ wdb info --json
 wdb screens --json
 ```
 
+如果平台部署了按设备配置的 HTTPS 签发入口，可在同一 CLI 里完成挑战、签发与兑换，不必拿到或保管授权文件：
+
+```sh
+wdb connect 192.0.2.10:18766 --fingerprint <trusted-sha256> --grant-url https://portal.example.test/api/devices/example-ops/ops-wdb-grant
+```
+
 第一行生成或读取当前 CLI 配置的**公钥**，平台发证时使用该公钥。文件应在当前用户的私有目录，使用后可删除。不要把凭证放入命令行参数、剪贴板命令、仓库、环境变量或日志。使用中转时只换连接地址；如果换了地址或重新连接需要兑换，向平台请求**新的**一次性凭证。指定平台凭证失败不会回退到旧配对。建议为预览使用独立的 `--config` 目录，以免替换同地址的普通配对记录。
 
 ## 签发端协议

@@ -438,7 +438,7 @@ const HELP = `wdb — Windows Debug Bridge
   wdb connect <server-IP-or-hostname>[:18766] [--name <client-name>]
     Approve on the server; no pairing code required. First certificate is saved automatically.
     Prints connected / already connected / failed / timed out. Use info for details.
-    Platform access: wdb grant-key [--json], then wdb connect <server> --fingerprint <SHA256> --grant-file <path>.
+    Platform access: wdb grant-key [--json], then wdb connect <server> --fingerprint <SHA256> --grant-url <HTTPS URL> (or --grant-file <path>).
     Optional trusted pin: --fingerprint <SHA256>; --approval-timeout <ms> defaults to 150000.
   wdb devices [--watch] [--duration <ms>] | disconnect [address] | info
     Offline rows: current terminal only, hidden after 10 minutes; pairing is retained.
@@ -498,7 +498,9 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     if(options.local||(!options.device&&await local.localServerInstalled()))return {options,result:await local.manageLocalClients(words,{timeoutMs:numberOption(options['request-timeout'],10000,'--request-timeout',1)})};
   }
   const dir = await resolveConfigDir(options);
-  if (options['grant-file']!==undefined&&command!=='connect')throw new CliError('INVALID_ARGUMENT','--grant-file is only supported for connect.');
+  const wantsGrant=options['grant-file']!==undefined||options['grant-url']!==undefined;
+  if(wantsGrant&&command!=='connect')throw new CliError('INVALID_ARGUMENT','Platform grant options are only supported for connect.');
+  if(options['grant-file']!==undefined&&options['grant-url']!==undefined)throw new CliError('INVALID_ARGUMENT','Use --grant-url or --grant-file, not both.');
   if(command==='grant-key'){
     if(words.length||Object.keys(options).some(k=>!['json','config'].includes(k)))throw new CliError('INVALID_ARGUMENT','Use grant-key [--json] [--config <dir>].');
     const {publicKey}=await require('./client-grant').grantKey(dir,true);
@@ -513,8 +515,8 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     const url = normalizeTarget(words[0]);
     const approvalTimeout=numberOption(options['approval-timeout'],150000,'--approval-timeout',1000);
     let device = config.devices.find(entry => entry.url === url);
-    if (device?.delegated&&options['grant-file']===undefined&&(!device.token||device.expiresAt<=Math.floor(Date.now()/1000)))throw new CliError('GRANT_EXPIRED','Request a fresh grant from the platform and use --grant-file.');
-    if (device&&options['grant-file']===undefined) {
+    if (device?.delegated&&!wantsGrant&&(!device.token||device.expiresAt<=Math.floor(Date.now()/1000)))throw new CliError('GRANT_EXPIRED','Request a fresh grant from the platform and use --grant-url or --grant-file.');
+    if (device&&!wantsGrant) {
       setSession(device,options,io);
       if (options.fingerprint && normalizeFingerprint(options.fingerprint) !== device.fingerprint) throw new CliError('CERTIFICATE_MISMATCH', 'Supplied fingerprint differs from saved device identity. Verify the server certificate before changing saved trust.');
       let health, alreadyConnected = device.connected !== false;
@@ -535,7 +537,7 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
         return { options, result: connectionResult(url, alreadyConnected ? 'already_connected' : 'connected') };
       }
     }
-    const delegated=options['grant-file']!==undefined;
+    const delegated=wantsGrant;
     if(delegated&&!options.fingerprint)throw new CliError('FINGERPRINT_REQUIRED','Platform grants require an explicitly trusted fingerprint.');
     if(delegated&&device&&normalizeFingerprint(options.fingerprint)!==device.fingerprint)throw new CliError('CERTIFICATE_MISMATCH','Supplied fingerprint differs from saved device identity.');
     const fingerprint=device?.fingerprint||(options.fingerprint?normalizeFingerprint(options.fingerprint):await discoverFingerprint(url,numberOption(options['request-timeout'],10000,'--request-timeout',1)));
@@ -543,7 +545,8 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     setSession(next,options,io);
     let paired;
     if(delegated){
-      const request=await require('./client-grant').grantRequest(dir,options['grant-file']);
+      const {grantRequest,platformGrantRequest}=require('./client-grant');
+      const request=options['grant-url']!==undefined?await platformGrantRequest(dir,options['grant-url'],fingerprint):await grantRequest(dir,options['grant-file']);
       paired=await api(next,'POST','/v1/platform-grant',request,10000,{reconnectMs:0});
       if(paired.data?.delegated!==true||paired.data.scope!=='desktop.read'||!Number.isSafeInteger(paired.data.expiresAt))throw new CliError('INVALID_RESPONSE','Invalid delegated session.');
     }else{
