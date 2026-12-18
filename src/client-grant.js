@@ -1,6 +1,7 @@
 'use strict';
 const crypto=require('node:crypto');
 const fs=require('node:fs/promises');
+const https=require('node:https');
 const path=require('node:path');
 const {CliError}=require('./client-transport');
 async function grantKey(dir,create=false){
@@ -46,22 +47,30 @@ async function platformGrantRequest(dir,endpoint,fingerprint){
  }
  const {privateKey,publicKey}=await grantKey(dir);
  async function post(body){
-  const response=await fetch(target,{method:'POST',redirect:'error',cache:'no-store',
-   headers:{'content-type':'application/json'},signal:AbortSignal.timeout(8000),
-   body:JSON.stringify({...body,publicKey,fingerprint})}).catch(()=>{
-    throw new CliError('PLATFORM_UNREACHABLE','Cannot contact the platform over verified HTTPS; check the URL, CA and network.');
+  const data=JSON.stringify({...body,publicKey,fingerprint});
+  const chunks=await new Promise((resolve,reject)=>{
+   const request=https.request(target,{method:'POST',rejectUnauthorized:true,minVersion:'TLSv1.2',agent:false,
+    signal:AbortSignal.timeout(8000),headers:{'content-type':'application/json','content-length':Buffer.byteLength(data),'cache-control':'no-store'}},response=>{
+    if(response.statusCode!==200){
+     response.destroy();
+     reject(new CliError('PLATFORM_GRANT_DENIED',`The platform denied the grant (HTTP ${response.statusCode}). Check per-device enrollment.`));
+     return;
+    }
+    let len=0;
+    const chunks=[];
+    response.on('data',c=>{
+     len+=c.length;
+     if(len>8192){
+      reject(new CliError('INVALID_PLATFORM_RESPONSE','Platform grant response exceeds the size limit.'));
+      response.destroy();
+     }else chunks.push(c);
+    });
+    response.once('end',()=>resolve(chunks));
+    response.once('error',()=>reject(new CliError('PLATFORM_UNREACHABLE','Platform connection closed during authorization.')));
    });
-  if(!response.ok){
-   await response.body?.cancel();
-   throw new CliError('PLATFORM_GRANT_DENIED',`The platform denied the grant (HTTP ${response.status}). Check per-device enrollment.`);
-  }
-  const chunks=[];
-  let len=0;
-  for await(const c of response.body??[]){
-   len+=c.length;
-   if(len>8192)throw new CliError('INVALID_PLATFORM_RESPONSE','Platform grant response exceeds the size limit.');
-   chunks.push(c);
-  }
+   request.once('error',()=>reject(new CliError('PLATFORM_UNREACHABLE','Cannot contact the platform over verified HTTPS; check the URL, CA and network.')));
+   request.end(data);
+  });
   try{
    const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
    if(result.success!==true||!result.data)throw new Error();
