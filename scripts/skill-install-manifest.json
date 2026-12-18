@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceCommit": "661984441dc3e4dc10a5c0f2e10dfd464f9fabb9",
+  "sourceCommit": "c212484c036b40690104bd382492c15de02650a9",
   "files": [
     {
       "path": "SKILL.md",
@@ -17,8 +17,8 @@
     {
       "path": "references/commands.md",
       "mode": "100644",
-      "bytes": 6283,
-      "sha256": "2c3251dcbdb45e8cbf004c36ad32658c1562f1504462e05d24bbe92cd3875ff0"
+      "bytes": 7165,
+      "sha256": "22a22082e82979d65504ebf32e827dfcb7ad8d0fbd84c3e648de783df79ed1d9"
     },
     {
       "path": "references/connection.md",
