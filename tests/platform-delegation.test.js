@@ -5,6 +5,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const net=require('node:net');
+const {createServer}=require('node:http');
 const crypto=require('node:crypto');
 const {fixture,until}=require('./stream-fixture');
 const {api,withTransport}=require('../src/client-transport');
@@ -16,7 +17,11 @@ test('platform grants through the real CLI, pinned TLS and TCP relay without alt
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wdb-grant-test-'));
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  let approvals=0;
- const {bridge,device}=await fixture(t,{delegationDir:dir,approvePairing:async()=>{approvals++;return {decision:'approved',remember:true};}});
+ // Never call the installed desktop helper on a host that runs WDB already.
+ const helper=createServer((_req,res)=>{res.writeHead(401);res.end();});
+ await new Promise(r=>helper.listen(0,'127.0.0.1',r));
+ t.after(()=>new Promise(r=>{helper.close(r);helper.closeAllConnections();}));
+ const {bridge,device}=await fixture(t,{delegationDir:dir,helperPort:helper.address().port,approvePairing:async()=>{approvals++;return {decision:'approved',remember:true};}});
  const pin=device.fingerprint, cfg=path.join(dir,'config');
  const invoke=async(...a)=>{
   let out='',err='';
