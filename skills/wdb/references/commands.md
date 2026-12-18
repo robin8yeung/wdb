@@ -52,3 +52,5 @@ wdb --device <server> pull '<returned-artifact-path>' './screen.png' --json
 ```
 
 For record duration/FPS, touch schema, app installers, log filters, forwarding endpoint options or framework selectors, consult the bundled references and `wdb --help`. Match options to the installed version; do not assume newer Skill guidance implies an older installed server supports the feature. A terminal command returning success is not proof that a UI or deployment goal succeeded.
+
+平台委派预览：仅在管理员已登记平台签发方后使用 `wdb grant-key --json` 与 `wdb connect <address> --fingerprint <SHA256> --grant-file <path>`。凭证只适用于本设备和本 CLI 配置，不回退到普通配对。预览权限仅为状态和屏幕列表，不能运行 shell、传文件或使用 scrcpy。不要在消息或日志中输出 grant、私钥或本地短期会话 token。

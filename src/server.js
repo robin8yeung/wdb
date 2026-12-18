@@ -4,6 +4,7 @@ const https=require('node:https');const fs=require('node:fs');const path=require
 const {ROOT,argv,fail,atomic,read,sha,hashFile,equal,body,envelope,send}=require('./common');const {runOperation,executionIdentity}=require('./operations');
 const {newDeviceId,normalizeDeviceId}=require('./device-id');
 const {requestApproval,clientName,TEMPORARY_IDLE_MS}=require('./pairing');
+const {Delegation}=require('./delegation');
 const {TaskEvents}=require('./task-events');
 const {ServerStreams}=require('./server-streams');
 const {ForwardServer}=require('./forward-server');
@@ -20,24 +21,40 @@ class Bridge {
   this.helperSecret=fs.readFileSync(path.join(this.dir,'helper-secret'),'utf8').trim();
   this.clients=read(path.join(this.dir,'clients.json'),[]);this.tasks=new Map();this.active=new Map();this.leases=new Map();this.pairAttempts=new Map();this.uploads=new Set();this.clientSockets=new Map();
   this.temporaryClients=new Map();this.taskEvents=new TaskEvents();
+  this.delegation=new Delegation(options.delegationDir||path.join(ROOT,'platform-delegation'),this.config.deviceId);
   this.forwarding=new ForwardServer();
-  this.streams=new ServerStreams({deviceId:this.config.deviceId,authorize:req=>{const c=req.owner||this.identify(req);if(c.revokedAt||!this.clients.includes(c))throw fail('UNAUTHORIZED','Client was revoked',401);if(!this.isApproved(c))throw fail('PAIRING_REQUIRED','Client authorization expired',401);return c;},renew:c=>{if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());},audit:event=>this.audit(event),factories:options.streamFactories||{...this.forwarding.factories(),shell:shellFactory({helperPort:this.config.helperPort,helperSecret:this.helperSecret,deviceId:this.config.deviceId,desktopUser:installation.desktopUser})}});
+  this.streams=new ServerStreams({deviceId:this.config.deviceId,authorize:req=>{const c=req.owner||this.identify(req);if(c.delegated)throw fail('SCOPE_DENIED','This grant does not permit streaming, shell or forwarding',403);if(c.revokedAt||!this.clients.includes(c))throw fail('UNAUTHORIZED','Client was revoked',401);if(!this.isApproved(c))throw fail('PAIRING_REQUIRED','Client authorization expired',401);return c;},renew:c=>{if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());},audit:event=>this.audit(event),factories:options.streamFactories||{...this.forwarding.factories(),shell:shellFactory({helperPort:this.config.helperPort,helperSecret:this.helperSecret,deviceId:this.config.deviceId,desktopUser:installation.desktopUser})}});
   for(const f of fs.readdirSync(path.join(this.dir,'tasks'),{withFileTypes:true})){if(!f.isDirectory())continue;const t=read(path.join(this.dir,'tasks',f.name,'task.json'),null);if(!t)continue;if(['accepted','running'].includes(t.status)){if(t.op?.startsWith('input.')||t.op==='record.start')fs.writeFileSync(path.join(this.dir,'tasks',f.name,'cancel'),'SERVICE_RESTARTED');t.status='unknown';t.error={code:'SERVICE_RESTARTED',message:'Service restarted; prior operation outcome cannot be confirmed'};t.endedAt=new Date().toISOString();}this.tasks.set(t.id,t);this.save(t);}
-  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}this.cleanup();},1000);this.timer.unref();
+  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}for(const c of this.delegation.sessions.values())if(!this.delegation.approved(c))this.endDelegation(c);this.cleanup();},1000);this.timer.unref();
  }
  save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.taskEvents.publish(t);}
  audit(event){fs.appendFileSync(path.join(this.dir,'audit.jsonl'),JSON.stringify({...event,deviceId:this.config.deviceId,time:new Date().toISOString()})+'\n');}
  persistClients(){atomic(path.join(this.dir,'clients.json'),this.clients);}
- listClients(){return {clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)}))};}
- revokeClient(id){const c=this.clients.find(c=>c.id===id);if(!c)throw fail('CLIENT_NOT_FOUND','Client not found',404);c.revokedAt=new Date().toISOString();this.persistClients();this.temporaryClients.delete(id);this.streams.disconnect(id,'UNAUTHORIZED');this.taskEvents.disconnect(id);this.leases.delete(id);for(const t of this.tasks.values())if(t.clientId===id)this.cancel(t,'AUTHORIZATION_REVOKED');for(const socket of this.clientSockets.get(id)||[])socket.destroy();return {revoked:id};}
- identify(req){const token=(req.headers.authorization||'').replace(/^Bearer /,'');const c=this.clients.find(c=>!c.revokedAt&&equal(c.tokenHash,sha(token)));if(!c)throw fail('UNAUTHORIZED','Valid paired client token required',401);return c;}
- isApproved(c){return c.remembered!==false||Date.now()-(this.temporaryClients.get(c.id)||0)<(this.options.temporaryIdleMs||TEMPORARY_IDLE_MS);}
+ listClients(){return {clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)})).concat([...this.delegation.sessions.values()].map(c=>({id:c.id,name:c.name,scope:c.scope,expiresAt:c.expiresAt,remembered:false,authorized:this.isApproved(c)})))};}
+ endDelegation(c,except){this.delegation.sessions.delete(c.tokenHash);this.taskEvents.disconnect(c.id);this.leases.delete(c.id);for(const t of this.tasks.values())if(t.clientId===c.id)this.cancel(t,'DELEGATION_ENDED');for(const socket of this.clientSockets.get(c.id)||[])if(socket!==except)socket.destroy();}
+ delegatedRoute(client,u,req){
+  const p=u.pathname,m=req.method;
+  if((p==='/v1/health'||p==='/v1/info')&&m==='GET'||p==='/v1/heartbeat'&&m==='POST'||p==='/v1/connection'&&m==='DELETE')return;
+  if(p==='/v1/tasks'&&['GET','POST'].includes(m))return;
+  if(/^\/v1\/tasks\/[a-f0-9-]{36}(?:\/events|\/output)?$/.test(p)&&m==='GET')return;
+  if(/^\/v1\/tasks\/[a-f0-9-]{36}\/cancel$/.test(p)&&m==='POST')return;
+  throw fail('SCOPE_DENIED','This grant only permits read-only desktop diagnostics',403);
+ }
+ revokeClient(id){const delegated=[...this.delegation.sessions.values()].find(c=>c.id===id);if(delegated){this.endDelegation(delegated);return {revoked:id};}const c=this.clients.find(c=>c.id===id);if(!c)throw fail('CLIENT_NOT_FOUND','Client not found',404);c.revokedAt=new Date().toISOString();this.persistClients();this.temporaryClients.delete(id);this.streams.disconnect(id,'UNAUTHORIZED');this.taskEvents.disconnect(id);this.leases.delete(id);for(const t of this.tasks.values())if(t.clientId===id)this.cancel(t,'AUTHORIZATION_REVOKED');for(const socket of this.clientSockets.get(id)||[])socket.destroy();return {revoked:id};}
+ identify(req){const token=(req.headers.authorization||'').replace(/^Bearer /,'');const hash=sha(token);const c=this.delegation.sessions.get(hash)||this.clients.find(c=>!c.revokedAt&&equal(c.tokenHash,hash));if(!c)throw fail('UNAUTHORIZED','Valid paired client token required',401);return c;}
+ isApproved(c){if(c.delegated)return this.delegation.approved(c);return c.remembered!==false||Date.now()-(this.temporaryClients.get(c.id)||0)<(this.options.temporaryIdleMs||TEMPORARY_IDLE_MS);}
  approve(c,remember){c.remembered=remember;c.approvedAt=new Date().toISOString();if(remember)this.temporaryClients.delete(c.id);else this.temporaryClients.set(c.id,Date.now());this.persistClients();}
- auth(req,refreshLease=true){const c=this.identify(req);if(!this.isApproved(c)){this.temporaryClients.delete(c.id);throw fail('PAIRING_REQUIRED','Temporary authorization ended. Run connect to request approval on the server again.',401);}if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());if(refreshLease)this.leases.set(c.id,Date.now());let sockets=this.clientSockets.get(c.id);if(!sockets){sockets=new Set();this.clientSockets.set(c.id,sockets);}if(!sockets.has(req.socket)){sockets.add(req.socket);req.socket.once('close',()=>{sockets.delete(req.socket);if(sockets.size===0)this.clientSockets.delete(c.id);});}return c;}
+ auth(req,refreshLease=true){const c=this.identify(req);if(!this.isApproved(c)){if(c.delegated)throw fail('GRANT_EXPIRED','Request a fresh grant from the platform',401);this.temporaryClients.delete(c.id);throw fail('PAIRING_REQUIRED','Temporary authorization ended. Run connect to request approval on the server again.',401);}if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());if(refreshLease)this.leases.set(c.id,Date.now());let sockets=this.clientSockets.get(c.id);if(!sockets){sockets=new Set();this.clientSockets.set(c.id,sockets);}if(!sockets.has(req.socket)){sockets.add(req.socket);req.socket.once('close',()=>{sockets.delete(req.socket);if(sockets.size===0)this.clientSockets.delete(c.id);});}return c;}
  owned(id,client){const t=this.tasks.get(id);if(!t||t.clientId!==client.id)throw fail('TASK_NOT_FOUND','Task not found for this client',404);return t;}
  cancel(t,reason='CANCEL_REQUESTED'){const a=this.active.get(t.id);if(!a)return;fs.writeFileSync(path.join(a.dir,'cancel'),reason);a.controller.abort();t.cancelRequested=true;t.cancelReason=reason;this.save(t);}
  async submit(client,b){
   if(typeof b.op!=='string'||!b.op)throw fail('INVALID_ARGUMENT','Task operation required');
+  if(client.delegated){
+   if(!['desktop.status','screens'].includes(b.op))throw fail('SCOPE_DENIED','Operation is not in the desktop diagnostics scope',403);
+   if([...this.tasks.values()].filter(t=>t.clientId===client.id).length>=10)throw fail('DELEGATION_CAPACITY','Grant task limit reached',429);
+   // Do not pass attacker-controlled operation options or output paths to the helper.
+   b={op:b.op,args:{},timeoutMs:10000,submissionId:b.submissionId};
+  }
   if(b.op==='connection.approve')throw fail('INTERNAL_OPERATION','Connection approval is initiated only by the server pairing flow',403);
   if(b.op==='record.stop'){const target=this.owned(b.args?.id,client);if(target.op!=='record.start')throw fail('INVALID_ARGUMENT','Target task is not a recording');}
   let submissionHash;
@@ -84,6 +101,11 @@ class Bridge {
     }
     throw fail('INVALID_ARGUMENT','Unsupported local management operation');
    }
+   if(u.pathname==='/v1/platform-grant'&&req.method==='POST'){
+    const {c,token}=this.delegation.redeem(await body(req,8192));
+    this.audit({requestId,op:'delegation.redeem',clientId:c.id,operator:c.name,scope:c.scope,status:'succeeded',expiresAt:c.expiresAt});
+    return respond({clientId:c.id,token,deviceId:this.config.deviceId,version:VERSION,delegated:true,scope:c.scope,expiresAt:c.expiresAt,remembered:false});
+   }
    if(u.pathname==='/v1/pair'&&req.method==='POST'){
     const ip=req.socket.remoteAddress,attempt=this.pairAttempts.get(ip)||{count:0,until:Date.now()+60000};if(Date.now()>attempt.until){attempt.count=0;attempt.until=Date.now()+60000;}attempt.count++;this.pairAttempts.set(ip,attempt);if(attempt.count>10)throw fail('RATE_LIMITED','Pairing attempt limit reached; retry after one minute',429);
     // Local consent is the authorization gate. Legacy pairingCode fields are ignored.
@@ -93,7 +115,7 @@ class Bridge {
     const token=crypto.randomBytes(32).toString('base64url');const c={id:crypto.randomUUID(),name,tokenHash:sha(token),createdAt:new Date().toISOString(),remoteAddress:req.socket.remoteAddress};this.clients.push(c);this.approve(c,approval.remember);this.audit({requestId,clientId:c.id,op:'pair',status:'succeeded',remembered:c.remembered});return respond({clientId:c.id,token,deviceId:this.config.deviceId,version:VERSION,remembered:c.remembered,...(!c.remembered?{temporaryIdleMs:this.options.temporaryIdleMs||TEMPORARY_IDLE_MS}:{})});
    }
    if(u.pathname==='/v1/connection'&&req.method==='POST'){
-    const c=this.identify(req);if(!this.isApproved(c)){
+    const c=this.identify(req);if(c.delegated)throw fail('SCOPE_DENIED','Request a fresh grant from the platform',403);if(!this.isApproved(c)){
      const approval=await requestApproval(this,req,res,c.name,requestId);
      if(c.revokedAt)throw fail('UNAUTHORIZED','Client was revoked while approval was pending',401);
      this.approve(c,approval.remember);this.audit({requestId,clientId:c.id,op:'connection.approve',status:'succeeded',remembered:c.remembered});
@@ -101,6 +123,11 @@ class Bridge {
     return respond({connected:true,clientId:c.id,remembered:c.remembered!==false});
    }
    client=this.auth(req,u.pathname!=='/v1/health');
+   if(client.delegated){
+    this.delegatedRoute(client,u,req);
+    if(u.pathname==='/v1/info')return respond({version:VERSION,protocolVersion:1,deviceId:this.config.deviceId,hostname:os.hostname(),capabilities:['desktop.status','screens'],scope:client.scope,expiresAt:client.expiresAt});
+    if(u.pathname==='/v1/connection'&&req.method==='DELETE'){this.endDelegation(client,req.socket);return respond({disconnected:true,credentialsRetained:false,reauthorizationRequired:true});}
+   }
    if(u.pathname==='/v1/health'&&req.method==='GET')return respond({version:VERSION,protocolVersion:1,deviceId:this.config.deviceId,hostname:os.hostname(),serverProcessId:process.pid,taskSubmissionDeduplication:true,connectionApproval:true,taskEvents:true,streaming:this.streams.capabilities()});
    if(u.pathname==='/v1/info'&&req.method==='GET'){
     const dir=path.join(this.dir,'tasks','.status');fs.mkdirSync(dir,{recursive:true});let desktop;

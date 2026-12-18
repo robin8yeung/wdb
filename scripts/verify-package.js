@@ -9,7 +9,7 @@ const { execFileSync } = require('node:child_process');
 async function verify(root) {
   root = fs.realpathSync(root);
   const required = ['BUILD-INFO.json', 'runtime/node', 'runtime/NODE-LICENSE.txt', 'bin/wdb',
-    'src/cli.js', 'src/client-transport.js', 'src/device-id.js', 'scripts/verify-package.js',
+    'src/cli.js', 'src/client-grant.js', 'src/client-transport.js', 'src/device-id.js', 'scripts/verify-package.js',
     'scripts/validate-lan.js', 'skills/wdb/SKILL.md', 'README.md', 'docs/MACOS-CLIENT.md'];
   const actual = new Set();
   function walk(dir) {

@@ -438,6 +438,7 @@ const HELP = `wdb — Windows Debug Bridge
   wdb connect <server-IP-or-hostname>[:18766] [--name <client-name>]
     Approve on the server; no pairing code required. First certificate is saved automatically.
     Prints connected / already connected / failed / timed out. Use info for details.
+    Platform access: wdb grant-key [--json], then wdb connect <server> --fingerprint <SHA256> --grant-file <path>.
     Optional trusted pin: --fingerprint <SHA256>; --approval-timeout <ms> defaults to 150000.
   wdb devices [--watch] [--duration <ms>] | disconnect [address] | info
     Offline rows: current terminal only, hidden after 10 minutes; pairing is retained.
@@ -497,6 +498,12 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     if(options.local||(!options.device&&await local.localServerInstalled()))return {options,result:await local.manageLocalClients(words,{timeoutMs:numberOption(options['request-timeout'],10000,'--request-timeout',1)})};
   }
   const dir = await resolveConfigDir(options);
+  if (options['grant-file']!==undefined&&command!=='connect')throw new CliError('INVALID_ARGUMENT','--grant-file is only supported for connect.');
+  if(command==='grant-key'){
+    if(words.length||Object.keys(options).some(k=>!['json','config'].includes(k)))throw new CliError('INVALID_ARGUMENT','Use grant-key [--json] [--config <dir>].');
+    const {publicKey}=await require('./client-grant').grantKey(dir,true);
+    return {options,result:makeEnvelope({publicKey})};
+  }
   const config = await readConfig(dir);
   if (command === 'devices') {
     const visibility=await new (require('./device-visibility').DeviceVisibility)(dir).load();
@@ -506,7 +513,8 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     const url = normalizeTarget(words[0]);
     const approvalTimeout=numberOption(options['approval-timeout'],150000,'--approval-timeout',1000);
     let device = config.devices.find(entry => entry.url === url);
-    if (device) {
+    if (device?.delegated&&options['grant-file']===undefined&&(!device.token||device.expiresAt<=Math.floor(Date.now()/1000)))throw new CliError('GRANT_EXPIRED','Request a fresh grant from the platform and use --grant-file.');
+    if (device&&options['grant-file']===undefined) {
       setSession(device,options,io);
       if (options.fingerprint && normalizeFingerprint(options.fingerprint) !== device.fingerprint) throw new CliError('CERTIFICATE_MISMATCH', 'Supplied fingerprint differs from saved device identity. Verify the server certificate before changing saved trust.');
       let health, alreadyConnected = device.connected !== false;
@@ -518,7 +526,7 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
           const renewed = await api(device, 'POST', '/v1/connection', {}, approvalTimeout, { reconnectMs: 0 });
           device.remembered = renewed.data.remembered;
           health = await discoverServer(device);
-        } else if (e.code !== 'UNAUTHORIZED') throw e;
+        } else if (e.code !== 'UNAUTHORIZED'||device.delegated) throw e;
       }
       if (health) {
         device.connected = true; device.lastConnected = new Date().toISOString(); device.hostname = health.data.hostname || device.hostname;
@@ -527,11 +535,21 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
         return { options, result: connectionResult(url, alreadyConnected ? 'already_connected' : 'connected') };
       }
     }
+    const delegated=options['grant-file']!==undefined;
+    if(delegated&&!options.fingerprint)throw new CliError('FINGERPRINT_REQUIRED','Platform grants require an explicitly trusted fingerprint.');
+    if(delegated&&device&&normalizeFingerprint(options.fingerprint)!==device.fingerprint)throw new CliError('CERTIFICATE_MISMATCH','Supplied fingerprint differs from saved device identity.');
     const fingerprint=device?.fingerprint||(options.fingerprint?normalizeFingerprint(options.fingerprint):await discoverFingerprint(url,numberOption(options['request-timeout'],10000,'--request-timeout',1)));
     const next = { url, fingerprint };
     setSession(next,options,io);
-    io.stderr.write('Waiting for approval on the Windows server (new connection).\n');
-    const paired = await api(next, 'POST', '/v1/pair', { name: options.name || os.hostname() },approvalTimeout,{reconnectMs:0});
+    let paired;
+    if(delegated){
+      const request=await require('./client-grant').grantRequest(dir,options['grant-file']);
+      paired=await api(next,'POST','/v1/platform-grant',request,10000,{reconnectMs:0});
+      if(paired.data?.delegated!==true||paired.data.scope!=='desktop.read'||!Number.isSafeInteger(paired.data.expiresAt))throw new CliError('INVALID_RESPONSE','Invalid delegated session.');
+    }else{
+      io.stderr.write('Waiting for approval on the Windows server (new connection).\n');
+      paired=await api(next,'POST','/v1/pair',{name:options.name||os.hostname()},approvalTimeout,{reconnectMs:0});
+    }
     if (!paired.data?.token || !paired.data.clientId || !paired.data.deviceId) throw new CliError('INVALID_RESPONSE', 'Pairing response is missing credentials or identity.');
     device = { ...next, ...paired.data, connected: true, lastConnected: new Date().toISOString() };
     setSession(device,options,io);
@@ -550,7 +568,8 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     device.connected=false;await saveConfig(dir,config);
     try{result=await api(device,'DELETE','/v1/connection',undefined,2000,{reconnectMs:0});}
     catch(e){result=makeEnvelope({disconnected:true,remoteNotified:false,notificationError:{code:e.code,message:e.message}},{deviceId:device.deviceId});}
-    result.data={...result.data,credentialsRetained:true};
+    if(device.delegated){delete device.token;await saveConfig(dir,config);}
+    result.data={...result.data,credentialsRetained:device.delegated?false:result.data.credentialsRetained??true};
   } else if (command === 'info') {
     result = await api(device, 'GET', '/v1/info');
     result.data.connection = { url: device.url, clientId: device.clientId, fingerprint: device.fingerprint, remembered: device.remembered !== false, lastConnected: device.lastConnected };
@@ -596,6 +615,7 @@ function exitCode(result) {
 }
 function printResult(result, options, io) {
   if (options.json) io.stdout.write(`${JSON.stringify(result)}\n`);
+  else if(options.command==='grant-key'&&result.data)io.stdout.write(result.data.publicKey+'\n');
   else if (options.command === 'connect') {
     const { address, state } = result.data;
     const destination = address ? ` to ${address}` : '';
