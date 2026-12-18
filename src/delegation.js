@@ -5,6 +5,8 @@ const path=require('node:path');
 const {atomic,read,fail,sha}=require('./common');
 const SCOPE='desktop.read';
 const MAX_SECONDS=300;
+const SESSION_MODE='live-v1';
+const PULSE_TIMEOUT_MS=35000;
 const tokenPart=/^[A-Za-z0-9_-]+$/;
 const identifier=/^[A-Za-z0-9._:@-]{1,128}$/;
 const domain='wdb-delegation-v1:';
@@ -30,8 +32,17 @@ class Delegation {
   }catch{}
   return null;
  }
- approved(c,now=Math.floor(Date.now()/1000)){return c.expiresAt>now&&this.trust()?.binding===c.trustBinding;}
+ trusted(c){return this.trust()?.binding===c.trustBinding;}
+ approved(c,now=Math.floor(Date.now()/1000)){
+  if(c.mode!==SESSION_MODE)return c.expiresAt>now&&this.trusted(c);
+  return Boolean(c.anchor&&Date.now()-c.anchor.last<PULSE_TIMEOUT_MS&&this.trusted(c));
+ }
+ usable(c){
+  if(c.mode===SESSION_MODE&&!c.anchor)return Date.now()<c.attachUntil&&this.trusted(c);
+  return this.approved(c);
+ }
  redeem(b){
+  if(b?.sessionMode!==undefined&&b.sessionMode!==SESSION_MODE)throw fail('INVALID_SESSION_MODE','Unsupported platform session mode',400);
   const trust=this.trust();
   if(!trust)throw fail('DELEGATION_DISABLED','A local administrator must enroll this WDB device with a platform issuer',403);
   let claims;
@@ -63,8 +74,9 @@ class Delegation {
   try{atomic(ledger,[...recent,{key:replayKey,exp:claims.exp}]);}catch{throw fail('DELEGATION_STORAGE_INVALID','Platform replay protection is unavailable',503);}
   const token=crypto.randomBytes(32).toString('base64url');
   const c={id:crypto.randomUUID(),name:claims.sub,tokenHash:sha(token),scope:SCOPE,expiresAt:claims.exp,trustBinding:trust.binding,delegated:true};
+  if(b.sessionMode===SESSION_MODE){c.mode=SESSION_MODE;c.attachUntil=Math.min(claims.exp*1000,Date.now()+15000);}
   this.sessions.set(c.tokenHash,c);
   return {c,token};
  }
 }
-module.exports={Delegation,SCOPE};
+module.exports={Delegation,SCOPE,SESSION_MODE};

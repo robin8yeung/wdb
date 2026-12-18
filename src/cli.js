@@ -515,8 +515,9 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     const url = normalizeTarget(words[0]);
     const approvalTimeout=numberOption(options['approval-timeout'],150000,'--approval-timeout',1000);
     let device = config.devices.find(entry => entry.url === url);
-    if (device?.delegated&&!wantsGrant&&(!device.token||device.expiresAt<=Math.floor(Date.now()/1000)))throw new CliError('GRANT_EXPIRED','Request a fresh grant from the platform and use --grant-url or --grant-file.');
-    if (device&&!wantsGrant) {
+    if(wantsGrant&&device&&!device.delegated)throw new CliError('PROFILE_CONFLICT','This address already has a regular pairing. Use a separate --config profile for platform access.');
+    if (device?.delegated&&!wantsGrant&&(!device.token||device.connected===false||device.expiresAt<=Math.floor(Date.now()/1000)))throw new CliError('GRANT_EXPIRED','Request a fresh grant from the platform and use --grant-url or --grant-file.');
+    if (device&&(!wantsGrant||device.sessionMode==='live-v1'&&device.connected!==false&&device.token)) {
       setSession(device,options,io);
       if (options.fingerprint && normalizeFingerprint(options.fingerprint) !== device.fingerprint) throw new CliError('CERTIFICATE_MISMATCH', 'Supplied fingerprint differs from saved device identity. Verify the server certificate before changing saved trust.');
       let health, alreadyConnected = device.connected !== false;
@@ -528,7 +529,9 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
           const renewed = await api(device, 'POST', '/v1/connection', {}, approvalTimeout, { reconnectMs: 0 });
           device.remembered = renewed.data.remembered;
           health = await discoverServer(device);
-        } else if (e.code !== 'UNAUTHORIZED'||device.delegated) throw e;
+        } else if(device.delegated){
+          if(!wantsGrant||!['UNAUTHORIZED','GRANT_EXPIRED'].includes(e.code))throw e;
+        } else if(e.code!=='UNAUTHORIZED')throw e;
       }
       if (health) {
         device.connected = true; device.lastConnected = new Date().toISOString(); device.hostname = health.data.hostname || device.hostname;
@@ -543,12 +546,14 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     const fingerprint=device?.fingerprint||(options.fingerprint?normalizeFingerprint(options.fingerprint):await discoverFingerprint(url,numberOption(options['request-timeout'],10000,'--request-timeout',1)));
     const next = { url, fingerprint };
     setSession(next,options,io);
-    let paired;
+    let paired,anchor;
     if(delegated){
-      const {grantRequest,platformGrantRequest}=require('./client-grant');
+      const {grantRequest,platformGrantRequest,startPlatformSession,SESSION_MODE}=require('./client-grant');
       const request=options['grant-url']!==undefined?await platformGrantRequest(dir,options['grant-url'],fingerprint):await grantRequest(dir,options['grant-file']);
-      paired=await api(next,'POST','/v1/platform-grant',request,10000,{reconnectMs:0});
-      if(paired.data?.delegated!==true||paired.data.scope!=='desktop.read'||!Number.isSafeInteger(paired.data.expiresAt))throw new CliError('INVALID_RESPONSE','Invalid delegated session.');
+      paired=await api(next,'POST','/v1/platform-grant',{...request,sessionMode:SESSION_MODE},10000,{reconnectMs:0});
+      if(paired.data?.delegated!==true||paired.data.scope!=='desktop.read'||paired.data.sessionMode!==SESSION_MODE)throw new CliError('SERVER_UPGRADE_REQUIRED','This server does not support live platform sessions.');
+      if(!paired.data.token||!paired.data.clientId||!paired.data.deviceId)throw new CliError('INVALID_RESPONSE','Invalid delegated credentials.');
+      anchor=await startPlatformSession({...next,...paired.data},dir);
     }else{
       io.stderr.write('Waiting for approval on the Windows server (new connection).\n');
       paired=await api(next,'POST','/v1/pair',{name:options.name||os.hostname()},approvalTimeout,{reconnectMs:0});
@@ -556,10 +561,13 @@ async function execute(argv, io, parsed = parseArgv(argv)) {
     if (!paired.data?.token || !paired.data.clientId || !paired.data.deviceId) throw new CliError('INVALID_RESPONSE', 'Pairing response is missing credentials or identity.');
     device = { ...next, ...paired.data, connected: true, lastConnected: new Date().toISOString() };
     setSession(device,options,io);
-    const health=await discoverServer(device);device.hostname=health.data.hostname;
-    config.devices = [...config.devices.filter(entry => entry.url !== url), device];
-    await saveConfig(dir, config);
-    await (await new (require('./device-visibility').DeviceVisibility)(dir).load()).online(device);
+    try{
+      const health=await discoverServer(device);device.hostname=health.data.hostname;
+      config.devices = [...config.devices.filter(entry => entry.url !== url), device];
+      await saveConfig(dir, config);
+      anchor?.activate();
+      await (await new (require('./device-visibility').DeviceVisibility)(dir).load()).online(device);
+    }catch(e){anchor?.stop();throw e;}
     return { options, result: connectionResult(url, 'connected') };
   }
   const device = selectDevice(config, command === 'disconnect' ? words[0] || options.device : options.device, command === 'disconnect');
@@ -666,5 +674,8 @@ async function runMain(argv, io) {
   }
 }
 function main(argv = process.argv.slice(2), io = process) { return withTransport(() => runMain(argv, io)); }
-if (require.main === module) main().then(code => { process.exitCode = code; });
+if (require.main === module) {
+  if(process.argv.length===3&&process.argv[2]==='__platform-session-worker')require('./client-grant').platformSessionWorker();
+  else main().then(code => { process.exitCode = code; });
+}
 module.exports = { main, execute, parseArgv, normalizeTarget, normalizeFingerprint, selectDevice, openRequest, api, sha256, pushOne, pullFile, pullDirectory, desktopCommand, CliError, resolveConfigDir, readConfig, saveConfig };

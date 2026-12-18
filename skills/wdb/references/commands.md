@@ -56,3 +56,5 @@ For record duration/FPS, touch schema, app installers, log filters, forwarding e
 平台委派预览：仅在管理员已登记平台签发方后使用 `wdb grant-key --json` 与 `wdb connect <address> --fingerprint <SHA256> --grant-file <path>`。凭证只适用于本设备和本 CLI 配置，不回退到普通配对。预览权限仅为状态和屏幕列表，不能运行 shell、传文件或使用 scrcpy。不要在消息或日志中输出 grant、私钥或本地短期会话 token。
 
 接入了 HTTPS 签发端的同一预览支持 `--grant-url <HTTPS URL>` 代替 `--grant-file`；CLI 校验平台证书，拒绝重定向，用登记私钥签署一次性挑战，不把授权写入文件。
+
+持续平台会话：短期票据只用于建连；连接保持期间不因用户空闲或原票据过期而退出。断开后重新运行带 `--grant-url` 的连接命令。不替换同地址的普通配对；使用不同配置时需要登记对应的公钥。

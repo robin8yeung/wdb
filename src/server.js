@@ -4,7 +4,7 @@ const https=require('node:https');const fs=require('node:fs');const path=require
 const {ROOT,argv,fail,atomic,read,sha,hashFile,equal,body,envelope,send}=require('./common');const {runOperation,executionIdentity}=require('./operations');
 const {newDeviceId,normalizeDeviceId}=require('./device-id');
 const {requestApproval,clientName,TEMPORARY_IDLE_MS}=require('./pairing');
-const {Delegation}=require('./delegation');
+const {Delegation,SESSION_MODE}=require('./delegation');
 const {TaskEvents}=require('./task-events');
 const {ServerStreams}=require('./server-streams');
 const {ForwardServer}=require('./forward-server');
@@ -25,13 +25,28 @@ class Bridge {
   this.forwarding=new ForwardServer();
   this.streams=new ServerStreams({deviceId:this.config.deviceId,authorize:req=>{const c=req.owner||this.identify(req);if(c.delegated)throw fail('SCOPE_DENIED','This grant does not permit streaming, shell or forwarding',403);if(c.revokedAt||!this.clients.includes(c))throw fail('UNAUTHORIZED','Client was revoked',401);if(!this.isApproved(c))throw fail('PAIRING_REQUIRED','Client authorization expired',401);return c;},renew:c=>{if(c.remembered===false)this.temporaryClients.set(c.id,Date.now());},audit:event=>this.audit(event),factories:options.streamFactories||{...this.forwarding.factories(),shell:shellFactory({helperPort:this.config.helperPort,helperSecret:this.helperSecret,deviceId:this.config.deviceId,desktopUser:installation.desktopUser})}});
   for(const f of fs.readdirSync(path.join(this.dir,'tasks'),{withFileTypes:true})){if(!f.isDirectory())continue;const t=read(path.join(this.dir,'tasks',f.name,'task.json'),null);if(!t)continue;if(['accepted','running'].includes(t.status)){if(t.op?.startsWith('input.')||t.op==='record.start')fs.writeFileSync(path.join(this.dir,'tasks',f.name,'cancel'),'SERVICE_RESTARTED');t.status='unknown';t.error={code:'SERVICE_RESTARTED',message:'Service restarted; prior operation outcome cannot be confirmed'};t.endedAt=new Date().toISOString();}this.tasks.set(t.id,t);this.save(t);}
-  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}for(const c of this.delegation.sessions.values())if(!this.delegation.approved(c))this.endDelegation(c);this.cleanup();},1000);this.timer.unref();
+  this.timer=setInterval(()=>{for(const [id,a] of this.active){const t=this.tasks.get(id);if(t.op.startsWith('input.')&&Date.now()-(this.leases.get(t.clientId)||0)>10000)this.cancel(t,'CONTROL_CONNECTION_LOST');}for(const c of this.delegation.sessions.values())if(!this.delegation.usable(c))this.endDelegation(c);this.cleanup();},1000);this.timer.unref();
  }
  save(t){t.deviceId=normalizeDeviceId(t.deviceId);atomic(path.join(this.dir,'tasks',t.id,'task.json'),t);this.taskEvents.publish(t);}
  audit(event){fs.appendFileSync(path.join(this.dir,'audit.jsonl'),JSON.stringify({...event,deviceId:this.config.deviceId,time:new Date().toISOString()})+'\n');}
  persistClients(){atomic(path.join(this.dir,'clients.json'),this.clients);}
- listClients(){return {clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)})).concat([...this.delegation.sessions.values()].map(c=>({id:c.id,name:c.name,scope:c.scope,expiresAt:c.expiresAt,remembered:false,authorized:this.isApproved(c)})))};}
- endDelegation(c,except){this.delegation.sessions.delete(c.tokenHash);this.taskEvents.disconnect(c.id);this.leases.delete(c.id);for(const t of this.tasks.values())if(t.clientId===c.id)this.cancel(t,'DELEGATION_ENDED');for(const socket of this.clientSockets.get(c.id)||[])if(socket!==except)socket.destroy();}
+ listClients(){return {clients:this.clients.map(({tokenHash,...c})=>({...c,remembered:c.remembered!==false,authorized:!c.revokedAt&&this.isApproved(c)})).concat([...this.delegation.sessions.values()].map(c=>({id:c.id,name:c.name,scope:c.scope,...this.delegatedSessionMetadata(c),remembered:false,authorized:this.isApproved(c)})))};}
+ delegatedSessionMetadata(c){return c.mode===SESSION_MODE?{sessionMode:c.mode}:{expiresAt:c.expiresAt};}
+ endDelegation(c,except){if(!this.delegation.sessions.delete(c.tokenHash))return;c.anchor?.req.destroy();this.taskEvents.disconnect(c.id);this.leases.delete(c.id);for(const t of this.tasks.values())if(t.clientId===c.id)this.cancel(t,'DELEGATION_ENDED');for(const socket of this.clientSockets.get(c.id)||[])if(socket!==except)socket.destroy();}
+ openDelegation(req,res){
+  const c=this.identify(req);
+  if(c.mode!==SESSION_MODE||c.anchor||!this.delegation.usable(c))throw fail('SESSION_UNAVAILABLE','Request a fresh platform grant to open a session',403);
+  c.anchor={req,last:Date.now()};
+  const end=()=>this.endDelegation(c);
+  req.on('error',end);req.once('end',end);res.once('close',end);res.once('error',end);
+  req.on('data',chunk=>{
+   if(chunk.length>16||chunk.some(byte=>byte!==49)||!this.delegation.approved(c)){end();return;}
+   c.anchor.last=Date.now();
+   if(!res.write('1'))end();
+  });
+  res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store','x-wdb-session':SESSION_MODE,'x-content-device-id':this.config.deviceId});
+  res.flushHeaders();
+ }
  delegatedRoute(client,u,req){
   const p=u.pathname,m=req.method;
   if((p==='/v1/health'||p==='/v1/info')&&m==='GET'||p==='/v1/heartbeat'&&m==='POST'||p==='/v1/connection'&&m==='DELETE')return;
@@ -51,7 +66,13 @@ class Bridge {
   if(typeof b.op!=='string'||!b.op)throw fail('INVALID_ARGUMENT','Task operation required');
   if(client.delegated){
    if(!['desktop.status','screens'].includes(b.op))throw fail('SCOPE_DENIED','Operation is not in the desktop diagnostics scope',403);
-   if([...this.tasks.values()].filter(t=>t.clientId===client.id).length>=10)throw fail('DELEGATION_CAPACITY','Grant task limit reached',429);
+   const owned=[...this.tasks.values()].filter(t=>t.clientId===client.id);
+   if(client.mode===SESSION_MODE){
+    const now=Date.now();
+    client.submissions=(client.submissions||[]).filter(at=>now-at<60000);
+    if(client.submissions.length>=10||owned.filter(t=>this.active.has(t.id)).length>=2)throw fail('DELEGATION_CAPACITY','Delegated task rate or concurrency limit reached',429);
+    client.submissions.push(now);
+   }else if(owned.length>=10)throw fail('DELEGATION_CAPACITY','Grant task limit reached',429);
    // Do not pass attacker-controlled operation options or output paths to the helper.
    b={op:b.op,args:{},timeoutMs:10000,submissionId:b.submissionId};
   }
@@ -101,10 +122,11 @@ class Bridge {
     }
     throw fail('INVALID_ARGUMENT','Unsupported local management operation');
    }
+   if(u.pathname==='/v1/platform-session'&&req.method==='POST')return this.openDelegation(req,res);
    if(u.pathname==='/v1/platform-grant'&&req.method==='POST'){
     const {c,token}=this.delegation.redeem(await body(req,8192));
     this.audit({requestId,op:'delegation.redeem',clientId:c.id,operator:c.name,scope:c.scope,status:'succeeded',expiresAt:c.expiresAt});
-    return respond({clientId:c.id,token,deviceId:this.config.deviceId,version:VERSION,delegated:true,scope:c.scope,expiresAt:c.expiresAt,remembered:false});
+    return respond({clientId:c.id,token,deviceId:this.config.deviceId,version:VERSION,delegated:true,scope:c.scope,...this.delegatedSessionMetadata(c),remembered:false});
    }
    if(u.pathname==='/v1/pair'&&req.method==='POST'){
     const ip=req.socket.remoteAddress,attempt=this.pairAttempts.get(ip)||{count:0,until:Date.now()+60000};if(Date.now()>attempt.until){attempt.count=0;attempt.until=Date.now()+60000;}attempt.count++;this.pairAttempts.set(ip,attempt);if(attempt.count>10)throw fail('RATE_LIMITED','Pairing attempt limit reached; retry after one minute',429);
@@ -125,7 +147,7 @@ class Bridge {
    client=this.auth(req,u.pathname!=='/v1/health');
    if(client.delegated){
     this.delegatedRoute(client,u,req);
-    if(u.pathname==='/v1/info')return respond({version:VERSION,protocolVersion:1,deviceId:this.config.deviceId,hostname:os.hostname(),capabilities:['desktop.status','screens'],scope:client.scope,expiresAt:client.expiresAt});
+    if(u.pathname==='/v1/info')return respond({version:VERSION,protocolVersion:1,deviceId:this.config.deviceId,hostname:os.hostname(),capabilities:['desktop.status','screens'],scope:client.scope,...this.delegatedSessionMetadata(client)});
     if(u.pathname==='/v1/connection'&&req.method==='DELETE'){this.endDelegation(client,req.socket);return respond({disconnected:true,credentialsRetained:false,reauthorizationRequired:true});}
    }
    if(u.pathname==='/v1/health'&&req.method==='GET')return respond({version:VERSION,protocolVersion:1,deviceId:this.config.deviceId,hostname:os.hostname(),serverProcessId:process.pid,taskSubmissionDeduplication:true,connectionApproval:true,taskEvents:true,streaming:this.streams.capabilities()});
@@ -171,7 +193,7 @@ class Bridge {
  listen(port=18766,host='127.0.0.1'){
   const server=https.createServer({pfx:fs.readFileSync(path.join(this.dir,'tls.pfx')),passphrase:fs.readFileSync(path.join(this.dir,'tls-password'),'utf8'),minVersion:'TLSv1.2'},(req,res)=>this.route(req,res));server.requestTimeout=0;server.headersTimeout=30000;this.streams.attach(server);this.server=server;return new Promise((resolve,reject)=>{server.once('error',reject);server.listen(port,host,()=>resolve(server));});
  }
- async close(){for(const t of this.tasks.values())if(t.op==='record.start')this.cancel(t,'SERVICE_STOPPED');clearInterval(this.timer);await this.streams.close();this.taskEvents.close();if(this.pendingPairing){this.pendingPairing.controller.abort();try{fs.writeFileSync(path.join(this.pendingPairing.dir,'cancel'),'SERVICE_STOPPED');}catch{}}return new Promise(r=>{this.server?.close(r);this.server?.closeAllConnections();if(!this.server)r();});}
+ async close(){for(const c of this.delegation.sessions.values())this.endDelegation(c);for(const t of this.tasks.values())if(t.op==='record.start')this.cancel(t,'SERVICE_STOPPED');clearInterval(this.timer);await this.streams.close();this.taskEvents.close();if(this.pendingPairing){this.pendingPairing.controller.abort();try{fs.writeFileSync(path.join(this.pendingPairing.dir,'cancel'),'SERVICE_STOPPED');}catch{}}return new Promise(r=>{this.server?.close(r);this.server?.closeAllConnections();if(!this.server)r();});}
 }
 if(require.main===module){const a=argv();const bridge=new Bridge({dataDir:a['data-dir'],helperPort:a['helper-port']});bridge.listen(Number(a.port||18766),a.host||'127.0.0.1').then(()=>console.log(JSON.stringify({event:'server-ready',port:Number(a.port||18766),deviceId:bridge.config.deviceId,pid:process.pid}))).catch(e=>{console.error(e);process.exitCode=1;});}
 module.exports={Bridge};
